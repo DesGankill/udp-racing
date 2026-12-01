@@ -1,10 +1,16 @@
 #include <iostream>
-#include <cstring>
 #include <thread>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <string>
+#include <vector>
 #include <winsock2.h>
 
+#include "experiment_profiles.hpp"
 #include "protocol.h"
+#include "reliable_client.hpp"
 #include "telemetry.h"
 #include "csv_logger.h"
 
@@ -33,14 +39,16 @@ PingResult SendPingAndWait(
     const sockaddr_in& serverAddress,
     Telemetry& telemetry,
     std::uint16_t sequence,
-    const std::string& seriesId);
+    const std::string& seriesId,
+    int timeoutMs = 1000);
 
 PingResult SendPingAndWait(
     SOCKET clientSocket,
     const sockaddr_in& serverAddress,
     Telemetry& telemetry,
     std::uint16_t sequence,
-    const std::string& seriesId)
+    const std::string& seriesId,
+    int timeoutMs)
 {
     PingResult result{};
     result.sequence = sequence;
@@ -102,7 +110,7 @@ PingResult SendPingAndWait(
 
     const auto deadline =
         sendTime +
-        std::chrono::milliseconds(1000);
+        std::chrono::milliseconds(timeoutMs);
 
     while (true)
     {
@@ -456,22 +464,228 @@ const ExperimentConfig& GetExperimentConfig(
     return baseline;
 }
 
+int RunReliableExperiment(
+    SOCKET clientSocket,
+    const sockaddr_in& serverAddress,
+    const std::string& experimentId,
+    int samples)
+{
+    ExperimentProfile profile = ReliableProfile(experimentId);
+    if (samples > 0)
+    {
+        profile.samples = samples;
+    }
+
+    std::cout
+        << "\n=== Reliable experiment: "
+        << profile.id
+        << " ===\n";
+    std::cout
+        << "samples="
+        << profile.samples
+        << ", lossPercent="
+        << profile.lossPercent
+        << ", delayMs="
+        << profile.delayMs
+        << ", jitterMs="
+        << profile.jitterMs
+        << ", maxAttempts="
+        << profile.maxAttempts
+        << ", seed="
+        << profile.seed
+        << '\n';
+
+    AdaptiveTimeout adaptiveTimeout;
+    Telemetry telemetry;
+    std::uint16_t pingSequence = 1000;
+
+    for (int i = 0; i < 5; ++i)
+    {
+        const PingResult result = SendPingAndWait(
+            clientSocket,
+            serverAddress,
+            telemetry,
+            pingSequence,
+            profile.id,
+            500);
+
+        if (result.status == ResponseStatus::Received)
+        {
+            adaptiveTimeout.OnSample(result.rttMs);
+        }
+
+        ++pingSequence;
+
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(20));
+    }
+
+    std::cout
+        << "Warmup RTO: "
+        << adaptiveTimeout.RtoMs()
+        << " ms\n";
+
+    ReliableClient reliableClient(
+        clientSocket,
+        serverAddress,
+        adaptiveTimeout);
+
+    const std::string csvPath = "docs/reliability_samples.csv";
+    std::filesystem::create_directories("docs");
+
+    const bool writeHeader =
+        !std::filesystem::exists(csvPath) ||
+        std::filesystem::file_size(csvPath) == 0;
+
+    std::ofstream csv(csvPath, std::ios::app);
+    if (!csv.is_open())
+    {
+        std::cerr << "Failed to open " << csvPath << '\n';
+        return 1;
+    }
+
+    if (writeHeader)
+    {
+        csv
+            << "series_id;sample;sequence;attempts;retransmissions;"
+            << "delivered_first_try;failed;time_to_ack_ms;rto_ms;"
+            << "loss_percent;delay_ms;jitter_ms;max_attempts;seed;status\n";
+    }
+
+    std::size_t deliveredFirstTry = 0;
+    std::size_t failed = 0;
+    std::size_t retransmissionTotal = 0;
+    double attemptSum = 0.0;
+    double ackTimeSum = 0.0;
+    std::size_t ackTimeCount = 0;
+
+    std::uint16_t sequence = 1;
+
+    for (int sample = 1; sample <= profile.samples; ++sample)
+    {
+        const ShootDelivery delivery =
+            reliableClient.SendShoot(sequence, 1);
+
+        if (delivery.deliveredFirstTry)
+        {
+            ++deliveredFirstTry;
+        }
+
+        if (delivery.failed)
+        {
+            ++failed;
+        }
+
+        retransmissionTotal += delivery.retransmissions;
+        attemptSum += static_cast<double>(delivery.attempts);
+
+        if (delivery.delivered)
+        {
+            ackTimeSum += delivery.timeToAckMs;
+            ++ackTimeCount;
+        }
+
+        csv
+            << profile.id << ';'
+            << sample << ';'
+            << delivery.sequence << ';'
+            << delivery.attempts << ';'
+            << delivery.retransmissions << ';'
+            << (delivery.deliveredFirstTry ? 1 : 0) << ';'
+            << (delivery.failed ? 1 : 0) << ';';
+
+        if (delivery.delivered)
+        {
+            csv << std::fixed << std::setprecision(3)
+                << delivery.timeToAckMs;
+        }
+
+        csv
+            << ';'
+            << std::fixed << std::setprecision(3)
+            << delivery.rtoAfterMs << ';'
+            << profile.lossPercent << ';'
+            << profile.delayMs << ';'
+            << profile.jitterMs << ';'
+            << profile.maxAttempts << ';'
+            << profile.seed << ';'
+            << (delivery.failed ? "failed" : "acked")
+            << '\n';
+
+        ++sequence;
+
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(20));
+    }
+
+    const double avgAttempts =
+        attemptSum / static_cast<double>(profile.samples);
+    const double avgAckMs =
+        ackTimeCount == 0
+            ? 0.0
+            : ackTimeSum / static_cast<double>(ackTimeCount);
+    const double failedShare =
+        100.0 * static_cast<double>(failed) /
+        static_cast<double>(profile.samples);
+
+    std::cout
+        << "SUMMARY series="
+        << profile.id
+        << " sent="
+        << profile.samples
+        << " first="
+        << deliveredFirstTry
+        << " retrans="
+        << retransmissionTotal
+        << " failed="
+        << failed
+        << " failed_pct="
+        << std::fixed << std::setprecision(2)
+        << failedShare
+        << " avg_attempts="
+        << std::setprecision(3)
+        << avgAttempts
+        << " avg_ack_ms="
+        << avgAckMs
+        << " final_rto_ms="
+        << adaptiveTimeout.RtoMs()
+        << '\n';
+
+    return 0;
+}
+
 int main(int argc, char* argv[])
 {
+    std::string mode = "ping";
     std::string experimentId = "baseline";
+    int reliableSamples = 50;
 
     if (argc >= 2)
     {
-        experimentId = argv[1];
+        const std::string argument = argv[1];
+        if (argument == "demo" ||
+            argument == "reliable" ||
+            argument == "ping")
+        {
+            mode = argument;
+            if (argc >= 3)
+            {
+                experimentId = argv[2];
+            }
+        }
+        else
+        {
+            experimentId = argument;
+        }
+    }
+
+    if (argc >= 4 && mode == "reliable")
+    {
+        reliableSamples = std::stoi(argv[3]);
     }
 
     const ExperimentConfig& experiment =
         GetExperimentConfig(experimentId);
-
-    std::cout
-        << "Experiment: "
-        << experiment.id
-        << '\n';
 
     WSADATA wsaData{};
 
@@ -491,149 +705,84 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    Telemetry telemetry;
-    CsvLogger csvLogger("results.csv");
-
     sockaddr_in serverAddress{};
     serverAddress.sin_family = AF_INET;
     serverAddress.sin_addr.s_addr =
         inet_addr("127.0.0.1");
     serverAddress.sin_port = htons(54000);
 
-    // -------------------------
-    // PING / PONG test
-    // -------------------------
+    if (mode == "reliable")
+    {
+        const int code = RunReliableExperiment(
+            clientSocket,
+            serverAddress,
+            experimentId,
+            reliableSamples);
 
-    std::uint16_t pingSequence = 100;
+        closesocket(clientSocket);
+        WSACleanup();
+        return code;
+    }
 
-RunExperiment(
-    experiment,
-    clientSocket,
-    serverAddress,
-    csvLogger,
-    pingSequence);
+    if (mode != "demo")
+    {
+        std::cout
+            << "Experiment: "
+            << experiment.id
+            << '\n';
 
-    // -------------------------
-    // Original PР1 test
-    // -------------------------
+        Telemetry telemetry;
+        CsvLogger csvLogger("results.csv");
+        std::uint16_t pingSequence = 100;
+
+        RunExperiment(
+            experiment,
+            clientSocket,
+            serverAddress,
+            csvLogger,
+            pingSequence);
+    }
+
+    AdaptiveTimeout demoTimeout;
+    ReliableClient demoClient(
+        clientSocket,
+        serverAddress,
+        demoTimeout);
 
     for (uint16_t sequence = 1;
          sequence <= 10;
          ++sequence)
     {
-        bool sendMovement =
+        const bool sendMovement =
             (sequence % 2 == 1);
 
-        PacketHeader header{};
-
-        header.type =
-            static_cast<uint8_t>(
-                sendMovement
-                    ? PacketType::Movement
-                    : PacketType::Shoot);
-
-        header.sequence =
-            htons(sequence);
-
-        if (sendMovement)
+        if (!sendMovement)
         {
-            header.payloadSize =
-                htons(sizeof(MovementPayload));
-        }
-        else
-        {
-            header.payloadSize =
-                htons(sizeof(ShootPayload));
+            demoClient.SendShoot(sequence, 1);
+
+            std::cout << '\n';
+            std::this_thread::sleep_for(
+                std::chrono::seconds(1));
+            continue;
         }
 
-        header.version =
-            htons(kProtocolVersion);
+        const std::vector<std::uint8_t> packet =
+            SerializeMovement(
+                sequence,
+                10.0f + static_cast<float>(sequence),
+                20.0f,
+                0.0f,
+                kAckNotRequired);
 
-        char buffer[1024];
-        int packetSize = 0;
-
-        if (sendMovement)
-        {
-            MovementPayload movement{};
-
-            movement.x =
-                10.0f + sequence;
-
-            movement.y = 20.0f;
-            movement.z = 0.0f;
-
-            std::memcpy(
-                buffer,
-                &header,
-                sizeof(PacketHeader));
-
-            uint32_t xNetwork =
-                floatToNetwork(movement.x);
-
-            uint32_t yNetwork =
-                floatToNetwork(movement.y);
-
-            uint32_t zNetwork =
-                floatToNetwork(movement.z);
-
-            std::memcpy(
-                buffer + sizeof(PacketHeader),
-                &xNetwork,
-                sizeof(uint32_t));
-
-            std::memcpy(
-                buffer +
-                    sizeof(PacketHeader) +
-                    sizeof(uint32_t),
-                &yNetwork,
-                sizeof(uint32_t));
-
-            std::memcpy(
-                buffer +
-                    sizeof(PacketHeader) +
-                    sizeof(uint32_t) * 2,
-                &zNetwork,
-                sizeof(uint32_t));
-
-            packetSize =
-                sizeof(PacketHeader) +
-                sizeof(MovementPayload);
-
-            std::cout
-                << "Sending MOVEMENT, sequence="
-                << sequence
-                << '\n';
-        }
-        else
-        {
-            ShootPayload shoot{};
-
-            shoot.weaponId = 1;
-
-            std::memcpy(
-                buffer,
-                &header,
-                sizeof(PacketHeader));
-
-            std::memcpy(
-                buffer + sizeof(PacketHeader),
-                &shoot,
-                sizeof(ShootPayload));
-
-            packetSize =
-                sizeof(PacketHeader) +
-                sizeof(ShootPayload);
-
-            std::cout
-                << "Sending SHOOT, sequence="
-                << sequence
-                << '\n';
-        }
+        std::cout
+            << "Sending MOVEMENT, sequence="
+            << sequence
+            << '\n';
 
         int sentBytes = sendto(
             clientSocket,
-            buffer,
-            packetSize,
+            reinterpret_cast<const char*>(packet.data()),
+            static_cast<int>(packet.size()),
             0,
             reinterpret_cast<sockaddr*>(
                 &serverAddress),
@@ -670,108 +819,77 @@ RunExperiment(
             break;
         }
 
-        if (receivedBytes >=
-            static_cast<int>(
-                sizeof(PacketHeader)))
+        const auto* responseBytes =
+            reinterpret_cast<const std::uint8_t*>(
+                responseBuffer);
+
+        const auto responseHeader = ParseHeader(
+            responseBytes,
+            static_cast<std::size_t>(receivedBytes));
+
+        if (!responseHeader)
         {
-            PacketHeader responseHeader{};
-
-            std::memcpy(
-                &responseHeader,
-                responseBuffer,
-                sizeof(PacketHeader));
-
-            uint16_t responseSequence =
-                ntohs(responseHeader.sequence);
-
-            uint16_t responsePayloadSize =
-                ntohs(responseHeader.payloadSize);
-
+            std::cerr << "Invalid response packet\n";
+        }
+        else
+        {
             std::cout
                 << "Received response: "
                 << "type="
-                << static_cast<int>(
-                    responseHeader.type)
+                << static_cast<int>(responseHeader->type)
                 << ", sequence="
-                << responseSequence
+                << responseHeader->sequence
                 << ", payloadSize="
-                << responsePayloadSize
+                << responseHeader->payloadSize
+                << ", requiresAck="
+                << static_cast<int>(
+                       responseHeader->requiresAck)
                 << '\n';
 
-            if (responseHeader.type ==
-                static_cast<uint8_t>(
-                    PacketType::State))
+            if (responseHeader->type ==
+                static_cast<uint8_t>(PacketType::State))
             {
-                if (receivedBytes >=
-                    static_cast<int>(
-                        sizeof(PacketHeader) +
-                        sizeof(StatePayload)))
+                const auto state = ParseState(
+                    responseBytes,
+                    static_cast<std::size_t>(receivedBytes));
+
+                if (!state)
                 {
-                    uint16_t playerIdNetwork{};
-                    uint32_t xNetwork{};
-                    uint32_t yNetwork{};
-                    uint32_t zNetwork{};
-
-                    std::memcpy(
-                        &playerIdNetwork,
-                        responseBuffer +
-                            sizeof(PacketHeader),
-                        sizeof(uint16_t));
-
-                    std::memcpy(
-                        &xNetwork,
-                        responseBuffer +
-                            sizeof(PacketHeader) +
-                            sizeof(uint16_t),
-                        sizeof(uint32_t));
-
-                    std::memcpy(
-                        &yNetwork,
-                        responseBuffer +
-                            sizeof(PacketHeader) +
-                            sizeof(uint16_t) +
-                            sizeof(uint32_t),
-                        sizeof(uint32_t));
-
-                    std::memcpy(
-                        &zNetwork,
-                        responseBuffer +
-                            sizeof(PacketHeader) +
-                            sizeof(uint16_t) +
-                            sizeof(uint32_t) * 2,
-                        sizeof(uint32_t));
-
-                    uint16_t playerId =
-                        ntohs(playerIdNetwork);
-
-                    float x =
-                        floatFromNetwork(xNetwork);
-
-                    float y =
-                        floatFromNetwork(yNetwork);
-
-                    float z =
-                        floatFromNetwork(zNetwork);
-
+                    std::cerr << "Invalid STATE packet\n";
+                }
+                else
+                {
                     std::cout
                         << "State: "
                         << "playerId="
-                        << playerId
+                        << state->playerId
                         << ", x="
-                        << x
+                        << state->x
                         << ", y="
-                        << y
+                        << state->y
                         << ", z="
-                        << z
+                        << state->z
                         << '\n';
                 }
             }
-            else if (responseHeader.type ==
-                     static_cast<uint8_t>(
-                         PacketType::Ack))
+            else if (responseHeader->type ==
+                     static_cast<uint8_t>(PacketType::Ack))
             {
-                std::cout
-                    << "ACK received\n";
+                const auto ack = ParseAck(
+                    responseBytes,
+                    static_cast<std::size_t>(receivedBytes));
+
+                if (!ack)
+                {
+                    std::cerr << "Invalid ACK packet\n";
+                }
+                else
+                {
+                    std::cout
+                        << "ACK received, acknowledgedSequence="
+                        << ack->acknowledgedSequence
+                        << '\n';
+                }
             }
         }
 
